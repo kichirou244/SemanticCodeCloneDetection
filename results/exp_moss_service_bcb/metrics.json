@@ -1,0 +1,18 @@
+{
+  "protocol": "MOSS service (moss.stanford.edu), Java, score=max(pct_a,pct_b)/100, rule score>0.01 => clone",
+  "moss_url": "http://moss.stanford.edu/results/2/9206006690833",
+  "n_unique_functions": 912,
+  "n_matches": 1000,
+  "metrics": {
+    "threshold": 0.01,
+    "precision": 0.9268,
+    "recall": 0.0152,
+    "f1": 0.0299,
+    "tp": 38,
+    "fp": 3,
+    "fn": 2462,
+    "tn": 2497,
+    "n": 5000,
+    "n_flagged": 41
+  }
+}
