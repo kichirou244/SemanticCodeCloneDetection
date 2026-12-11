@@ -23,7 +23,14 @@ import time
 from typing import Any
 
 import numpy as np
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -162,6 +169,10 @@ def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0
         auc = float(roc_auc_score(y_true, y_prob))
     except Exception:
         auc = 0.5
+    try:
+        pr_auc = float(average_precision_score(y_true, y_prob))
+    except Exception:
+        pr_auc = 0.0
 
     return {
         "threshold": round(threshold, 4),
@@ -174,14 +185,23 @@ def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0
         "f1": round(f1, 4),
         "accuracy": round(acc, 4),
         "roc_auc": round(auc, 4),
+        "pr_auc": round(pr_auc, 4),
     }
 
 
-def find_optimal_threshold(y_true: np.ndarray, y_prob: np.ndarray) -> tuple[float, float]:
-    """Quét tìm ngưỡng threshold tối ưu hóa F1 trên tập validation."""
+def find_optimal_threshold(
+    y_true: np.ndarray, y_prob: np.ndarray, grid: np.ndarray | None = None
+) -> tuple[float, float]:
+    """Quét tìm ngưỡng threshold tối ưu hóa F1 trên tập validation.
+
+    Grid mặc định 0,01..0,99 theo `threshold.grid_step` trong config; hòa F1
+    giữ ngưỡng nhỏ nhất (duyệt tăng dần, chỉ cập nhật khi F1 lớn hơn).
+    """
+    if grid is None:
+        grid = np.round(np.arange(0.01, 1.0, 0.01), 4)
     best_f1 = -1.0
-    best_t = 0.5
-    for t in np.arange(0.1, 0.95, 0.02):
+    best_t = float(grid[0])
+    for t in grid:
         pred = (y_prob >= t).astype(int)
         score = f1_score(y_true, pred, zero_division=0)
         if score > best_f1:
@@ -380,10 +400,25 @@ def train_model(
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     
-    # Cosine Annealing Learning Rate Scheduler: giảm dần từ lr -> eta_min theo từng epoch
+    # Warmup tuyến tính (nếu config khai báo) rồi cosine decay lr -> eta_min theo epoch.
+    # Các run cũ có warmup_ratio=0.1 trong config nhưng runner bỏ qua; giờ áp đúng config.
     eta_min = float(tr_cfg.get("min_lr", 1e-6))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=eta_min)
-    logger.info("Khởi tạo CosineAnnealingLR (T_max=%d, lr=%.6f -> eta_min=%.6f)", epochs, lr, eta_min)
+    warmup_ratio = float(tr_cfg.get("warmup_ratio", 0.0))
+    warmup_epochs = min(int(round(epochs * warmup_ratio)), max(epochs - 1, 0)) if warmup_ratio > 0 else 0
+    cosine_epochs = max(epochs - warmup_epochs, 1)
+    floor = eta_min / lr if lr > 0 else 0.0
+
+    def lr_lambda(epoch: int) -> float:
+        if warmup_epochs > 0 and epoch < warmup_epochs:
+            return float(epoch + 1) / float(warmup_epochs)
+        progress = min(max(epoch - warmup_epochs, 0), cosine_epochs - 1) / max(cosine_epochs - 1, 1)
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    logger.info(
+        "Khởi tạo LR scheduler: warmup=%d epoch, cosine=%d epoch, lr=%.6f -> eta_min=%.6f",
+        warmup_epochs, cosine_epochs, lr, eta_min,
+    )
     
     # Loss function với tùy chọn Label Smoothing (giảm sốc gradient)
     label_smoothing = float(tr_cfg.get("label_smoothing", 0.0))
@@ -443,6 +478,13 @@ def train_model(
 
     logger.info("Cấu hình Early Stopping: enabled=%s, monitor=%s, mode=%s, min_delta=%.5f, patience=%d",
                 es_enabled, es_monitor, es_mode, es_min_delta, patience)
+    # Grid ngưỡng lấy từ config (`threshold.grid_step`), không hard-code 0.02.
+    th_cfg = cfg.get("threshold", {})
+    grid_step = float(th_cfg.get("grid_step", 0.01))
+    if grid_step <= 0:
+        raise ValueError(f"threshold.grid_step phải > 0, nhận {grid_step}")
+    th_grid = np.round(np.arange(grid_step, 1.0, grid_step), 4)
+
     logger.info("Bắt đầu huấn luyện từ epoch %d đến %d...", start_epoch, epochs)
     for epoch in range(start_epoch, epochs + 1):
         if (time.perf_counter() - t_start) > time_budget_s:
@@ -538,7 +580,7 @@ def train_model(
         val_preds_arr = np.array(val_preds)
         val_trues_arr = np.array(val_trues)
 
-        opt_t, opt_f1 = find_optimal_threshold(val_trues_arr, val_preds_arr)
+        opt_t, opt_f1 = find_optimal_threshold(val_trues_arr, val_preds_arr, grid=th_grid)
         metrics = compute_metrics(val_trues_arr, val_preds_arr, threshold=opt_t)
         ep_time = time.perf_counter() - ep_t0
 

@@ -6,7 +6,14 @@ from typing import Any
 
 import numpy as np
 from scipy.stats import binomtest
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 
 
 def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) -> dict[str, Any]:
@@ -28,6 +35,10 @@ def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) ->
         auc = float(roc_auc_score(y_true, y_prob))
     except ValueError:
         auc = 0.5
+    try:
+        pr_auc = float(average_precision_score(y_true, y_prob))
+    except ValueError:
+        pr_auc = 0.0
 
     return {
         "threshold": round(float(threshold), 4),
@@ -40,6 +51,7 @@ def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) ->
         "f1": round(float(f1), 4),
         "accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
         "roc_auc": round(auc, 4),
+        "pr_auc": round(pr_auc, 4),
     }
 
 

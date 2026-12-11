@@ -21,7 +21,14 @@ from typing import Any, Dict, List, Set, Tuple
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -332,12 +339,17 @@ def evaluate_model(model: nn.Module, loader: DataLoader, device: torch.device) -
     return np.concatenate(all_probs), np.concatenate(all_labels)
 
 
-def find_best_threshold(probs: np.ndarray, labels: np.ndarray) -> Tuple[float, Dict[str, Any]]:
+def find_best_threshold(
+    probs: np.ndarray, labels: np.ndarray, fixed_threshold: float | None = None
+) -> Tuple[float, Dict[str, Any]]:
+    """Quét F1 để chọn ngưỡng. Khi `fixed_threshold` được truyền, chỉ đánh giá
+    tại ngưỡng đã chốt trên validation (dùng cho test — không dò lại trên test)."""
     best_f1 = -1.0
     best_tau = 0.5
     best_metrics = {}
 
-    for tau in np.linspace(0.05, 0.95, 91):
+    grid = [float(fixed_threshold)] if fixed_threshold is not None else np.linspace(0.05, 0.95, 91)
+    for tau in grid:
         preds = (probs >= tau).astype(int)
         y = labels.astype(int)
         f1 = float(f1_score(y, preds, zero_division=0))
@@ -355,6 +367,10 @@ def find_best_threshold(probs: np.ndarray, labels: np.ndarray) -> Tuple[float, D
                 auc = float(roc_auc_score(y, probs))
             except Exception:
                 auc = 0.0
+            try:
+                pr_auc = float(average_precision_score(y, probs))
+            except Exception:
+                pr_auc = 0.0
 
             best_metrics = {
                 "threshold": best_tau,
@@ -367,6 +383,7 @@ def find_best_threshold(probs: np.ndarray, labels: np.ndarray) -> Tuple[float, D
                 "recall": round(rec, 4),
                 "f1": round(f1, 4),
                 "roc_auc": round(auc, 4),
+                "pr_auc": round(pr_auc, 4),
             }
     return best_tau, best_metrics
 
@@ -468,6 +485,7 @@ def train_model(
     scaler = GradScaler(enabled=torch.cuda.is_available())
 
     best_val_f1 = -1.0
+    best_tau_val = 0.5  # ngưỡng từ epoch có F1 validation tốt nhất -> dùng cho test
     checkpoint_path = output_dir / f"best_{model_name.lower()}.pt"
     history = []
     t_start = time.perf_counter()
@@ -532,6 +550,7 @@ def train_model(
 
         if val_metrics["f1"] > best_val_f1:
             best_val_f1 = val_metrics["f1"]
+            best_tau_val = tau_val
             torch.save(model.state_dict(), checkpoint_path)
             logger.info(">>> Đã lưu Best Checkpoint tại Epoch %d (Val F1: %.4f) <<<", epoch, best_val_f1)
 
@@ -542,7 +561,9 @@ def train_model(
     logger.info(">>> Đang đánh giá %s trên tập kiểm thử chuẩn 5.000 mẫu BigCloneBench...", model_name)
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
     test_probs, test_labels = evaluate_model(model, test_loader, device)
-    best_tau, test_metrics = find_best_threshold(test_probs, test_labels)
+    # Ngưỡng cố định từ validation; không dò ngưỡng trên test (tránh rò rỉ nhãn).
+    best_tau, test_metrics = find_best_threshold(test_probs, test_labels, fixed_threshold=best_tau_val)
+    test_metrics["threshold_source"] = "validation"
     test_metrics["train_time_hours"] = round(total_time_h, 2)
     test_metrics["model_name"] = model_name
 

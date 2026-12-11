@@ -1,0 +1,85 @@
+{
+  "protocol": "BigCloneBench Java; head(N) theo từng nhãn; code hash = sha256 sau normalize của loader; cặp vô thứ tự",
+  "splits": {
+    "train": {
+      "name": "Train",
+      "n_pairs": 30000,
+      "clone_pairs": 15000,
+      "nonclone_pairs": 15000,
+      "unique_function_ids": 7274,
+      "duplicate_pairs_within_split": 233
+    },
+    "validation": {
+      "name": "Validation",
+      "n_pairs": 3000,
+      "clone_pairs": 1500,
+      "nonclone_pairs": 1500,
+      "unique_function_ids": 903,
+      "duplicate_pairs_within_split": 0
+    },
+    "test": {
+      "name": "Test",
+      "n_pairs": 5000,
+      "clone_pairs": 2500,
+      "nonclone_pairs": 2500,
+      "unique_function_ids": 911,
+      "duplicate_pairs_within_split": 0
+    }
+  },
+  "cross_split": [
+    {
+      "splits": [
+        "train",
+        "validation"
+      ],
+      "function_id_overlap": 0,
+      "code_hash_overlap": 94,
+      "code_hash_overlap_examples": [
+        "007d2ea4c0ed3e61a09315c284941cdd256577b7e9099423bd657c7d94e9bbf5",
+        "038a717f518a305e660dacf4b7f30c4a4a8379d03e3d61656bffe31a4ce0f7d9",
+        "078e062bf89ca8db6815662f41d63771c72eb5e7e463b3d956431de72fd0ba22",
+        "07a3aed484d3adaa94a3c5e3929d85c6aed8dc061576d6923d0145ebdb002fd1",
+        "11b3b41deeb5e60a742b7df5d8205c578f7256c1fa937d7b1ff00c16e887a641"
+      ],
+      "unordered_pair_overlap": 0
+    },
+    {
+      "splits": [
+        "train",
+        "test"
+      ],
+      "function_id_overlap": 0,
+      "code_hash_overlap": 76,
+      "code_hash_overlap_examples": [
+        "000648f4bd3720441ff856af30a3a19c37905532283e917c5e68531047f5c2b2",
+        "07a3aed484d3adaa94a3c5e3929d85c6aed8dc061576d6923d0145ebdb002fd1",
+        "07f31b874c118e4b1a0d00a22a0d5ef98156593514520a0a505a1850840e5c3f",
+        "093a9a6bdd159ce300bdb5bf379d7231c04d8eff792965d567df1002dfb314ff",
+        "10f53e8295282f3f75558a47f38b97e10d1a4898338935cc5298f6547fa12cfd"
+      ],
+      "unordered_pair_overlap": 0
+    },
+    {
+      "splits": [
+        "validation",
+        "test"
+      ],
+      "function_id_overlap": 0,
+      "code_hash_overlap": 26,
+      "code_hash_overlap_examples": [
+        "07a3aed484d3adaa94a3c5e3929d85c6aed8dc061576d6923d0145ebdb002fd1",
+        "11d1c096d2f4cd605dd52a7b30ac2bdc7f6a5383a03b08caf7aca6e231edc57a",
+        "12801a3cc02c9d9c07756199b1ddd8ce0be30091c7a20222fa0e96572871038a",
+        "1392bdb96f9f0cc6bd0ab26580b24eb0e39dd8d22f21806ad84416707f0587cf",
+        "32c8b5679df15f9fa6523d9fa36de6f8ab32f410b503da67a93e0e8154c75ba1"
+      ],
+      "unordered_pair_overlap": 0
+    }
+  ],
+  "verdict": "FAIL",
+  "notes": [
+    "Function ID / cặp vô thứ tự giao nhau giữa các tập là rò rỉ cứng (FAIL).",
+    "Mã trùng nhau nhưng ID khác nhau giữa train/validation là rò rỉ nội dung vào bước chọn ngưỡng/early stopping (WARN).",
+    "Không tự động thay đổi dataset; cần quyết định nghiên cứu nếu muốn loại bỏ các cặp trùng mã."
+  ]
+}
