@@ -13,11 +13,16 @@ class TransformerPairClassifier(nn.Module):
         encoder: nn.Module | None = None,
         freeze_backbone: bool = False,
         pair_architecture: str = "concat_hA_hB_absdiff_mlp",
+        chunk_merge: str = "single",
     ):
         super().__init__()
         self.hf_id = hf_id
         self.freeze_backbone = freeze_backbone
         self.pair_architecture = pair_architecture
+        # "single" = đường cũ 2-D; "mean"/"max" = gộp CLS của nhiều chunk (3-D).
+        if chunk_merge not in ("single", "mean", "max"):
+            raise ValueError(f"chunk_merge không hợp lệ: {chunk_merge}")
+        self.chunk_merge = chunk_merge
         self.encoder = encoder if encoder is not None else AutoModel.from_pretrained(hf_id)
         if freeze_backbone:
             for p in self.encoder.parameters():
@@ -53,7 +58,37 @@ class TransformerPairClassifier(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def encode_side(self, inputs: dict) -> torch.Tensor:
-        return self.encoder(**inputs).last_hidden_state[:, 0, :]
+        """Một vector CLS cho mỗi hàm. Hỗ trợ input thường, chunking và DFG/GGMA."""
+        if "graph_bias" in inputs:
+            # GGMA: bias additive [B, 1, L, L] (0 = được attend, -1e4 = bị chặn).
+            bias = inputs["graph_bias"]
+            if bias.dim() == 3:
+                bias = bias.unsqueeze(1)
+            enc_inputs = {"input_ids": inputs["input_ids"], "attention_mask": bias}
+            if "token_type_ids" in inputs:
+                enc_inputs["token_type_ids"] = inputs["token_type_ids"]
+            return self.encoder(**enc_inputs).last_hidden_state[:, 0, :]
+
+        if "chunk_mask" not in inputs:
+            return self.encoder(**inputs).last_hidden_state[:, 0, :]
+
+        chunk_mask = inputs["chunk_mask"]
+        enc_inputs = {k: v for k, v in inputs.items() if k != "chunk_mask"}
+        if enc_inputs["input_ids"].dim() != 3:
+            # mask được truyền nhưng input vẫn 2-D → bỏ qua mask, đi đường cũ.
+            return self.encoder(**enc_inputs).last_hidden_state[:, 0, :]
+
+        bsz, n_chunks, seq_len = enc_inputs["input_ids"].shape
+        flat = {k: v.reshape(bsz * n_chunks, seq_len) for k, v in enc_inputs.items()}
+        cls = self.encoder(**flat).last_hidden_state[:, 0, :].reshape(bsz, n_chunks, -1)
+
+        valid = chunk_mask.to(dtype=cls.dtype).unsqueeze(-1)  # [B, C, 1]
+        if self.chunk_merge == "max":
+            neg = torch.full_like(cls, -1e4)
+            merged = torch.where(valid > 0, cls, neg).max(dim=1).values
+        else:  # mean
+            merged = (cls * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+        return merged
 
     def pair_representation(self, ha: torch.Tensor, hb: torch.Tensor) -> torch.Tensor:
         diff = torch.abs(ha - hb)

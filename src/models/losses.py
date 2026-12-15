@@ -26,6 +26,41 @@ def focal_bce_with_logits(
     return (weight * bce).mean()
 
 
+def ohem_bce_with_logits(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    labels: torch.Tensor,
+    keep_ratio: float = 0.3,
+    min_keep: int = 4,
+    positives_weight: float = 1.0,
+) -> torch.Tensor:
+    """Online Hard Negative Mining trên BCE.
+
+    Giữ lại `keep_ratio` negative khó nhất (loss cao nhất) trong mỗi batch,
+    bỏ negative dễ đã dự đoán chắc; positive vẫn dùng hết. `labels` là nhãn thô
+    0/1 (không phải nhãn đã label-smoothing) để phân biệt lớp.
+
+    Trả về trung bình có trọng số: giữ scale tương đương BCE thường để không
+    phải chỉnh lại learning rate.
+    """
+    per = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    raw = labels.reshape(-1)
+    neg = raw < 0.5
+    pos = ~neg
+
+    pos_loss = per[pos].mean() if bool(pos.any()) else per.sum() * 0.0
+
+    neg_loss = per[neg]
+    if neg_loss.numel() > 0:
+        k = max(int(min_keep), int(torch.ceil(torch.tensor(keep_ratio * neg_loss.numel())).item()))
+        k = min(k, neg_loss.numel())
+        hard = torch.topk(neg_loss, k).values.mean()
+    else:
+        hard = per.sum() * 0.0
+
+    return (positives_weight * pos_loss + hard) / (positives_weight + 1.0)
+
+
 def supcon_loss(
     emb_a: torch.Tensor,
     emb_b: torch.Tensor,

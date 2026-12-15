@@ -15,17 +15,17 @@ import argparse
 import json
 import logging
 import math
-from pathlib import Path
 import random
 import sys
 import tarfile
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
 import torch
 import torch.nn as nn
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
 from torch.utils.data import DataLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -37,9 +37,16 @@ from src.common.config import load_config
 from src.common.seed import set_global_seed
 from src.data.loaders.base import ClonePairSample
 from src.data.loaders.bigclonebench import BigCloneBenchLoader
-from src.data.pairs.bcb_dataset import BCBPairDataset, collate_ast_pairs, collate_cpg_pairs, collate_text_pairs
+from src.data.pairs.bcb_dataset import (
+    BCBPairDataset,
+    collate_ast_pairs,
+    collate_cpg_pairs,
+    collate_text_pairs,
+)
 from src.models.astnn.model import ASTNNPairClassifier
-from src.models.losses import focal_bce_with_logits, supcon_loss
+from src.models.losses import focal_bce_with_logits, ohem_bce_with_logits, supcon_loss
+from src.models.transformer.chunking import collate_text_pairs_chunked
+from src.models.transformer.dfg import collate_text_pairs_dfg
 from src.models.transformer_pair import TransformerPairClassifier, load_tokenizer
 from src.representations.ast.store import ASTTreeStore
 
@@ -91,31 +98,44 @@ def build_model(cfg: dict[str, Any], device: torch.device) -> tuple[nn.Module, A
         hf_id = model_cfg.get("hf_id", "microsoft/codebert-base")
         pair_architecture = model_cfg.get("pair_architecture", "concat_hA_hB_absdiff_mlp")
         tokenizer = load_tokenizer(hf_id)
+        chunk_cfg = cfg.get("tokenizer", {}).get("chunking", {})
+        chunk_merge = (
+            str(chunk_cfg.get("merge", "mean")).lower()
+            if bool(chunk_cfg.get("enabled", False))
+            else "single"
+        )
         model = TransformerPairClassifier(
             hf_id=hf_id,
             dropout=dropout,
             pair_architecture=pair_architecture,
+            chunk_merge=chunk_merge,
         ).to(device)
         return model, tokenizer
 
     if model_id == "M3" or model_cfg.get("type") == "astnn":
         from src.representations.ast.extract import N_STMT
+
         hidden = int(model_cfg.get("hidden_size", 200))
         model = ASTNNPairClassifier(hidden=hidden, dropout=dropout, n_stmt=N_STMT).to(device)
         return model, None
 
     if model_id == "M4" or model_cfg.get("type") == "cpg_gnn":
         from src.models.cpg_gnn.model import CPGGNNPairClassifier
+
         hidden = int(model_cfg.get("hidden_dim", 128))
         num_layers = int(model_cfg.get("num_layers", 3))
         heads = int(model_cfg.get("heads", 4))
-        model = CPGGNNPairClassifier(hidden=hidden, num_layers=num_layers, heads=heads, dropout=dropout).to(device)
+        model = CPGGNNPairClassifier(
+            hidden=hidden, num_layers=num_layers, heads=heads, dropout=dropout
+        ).to(device)
         return model, None
 
     raise ValueError(f"Không nhận diện được loại mô hình trong config: {model_cfg}")
 
 
-def load_pairs_data(cfg: dict[str, Any], split: str = "train", max_samples: int | None = None) -> list[ClonePairSample]:
+def load_pairs_data(
+    cfg: dict[str, Any], split: str = "train", max_samples: int | None = None
+) -> list[ClonePairSample]:
     """Tải dữ liệu cặp cho một split cụ thể từ file local hoặc Hugging Face."""
     loader = BigCloneBenchLoader()
     d_cfg = cfg.get("dataset", {})
@@ -123,7 +143,11 @@ def load_pairs_data(cfg: dict[str, Any], split: str = "train", max_samples: int 
 
     # Ưu tiên các file parquet đã sinh sẵn
     if split == "train":
-        for target in [data_dir / "bcb_train.parquet", data_dir / "bcb_dev.parquet", data_dir / "bcb_smoke.parquet"]:
+        for target in [
+            data_dir / "bcb_train.parquet",
+            data_dir / "bcb_dev.parquet",
+            data_dir / "bcb_smoke.parquet",
+        ]:
             if target.exists():
                 return loader.load_parquet(target, max_samples=max_samples)
 
@@ -134,7 +158,9 @@ def load_pairs_data(cfg: dict[str, Any], split: str = "train", max_samples: int 
 
     if split == "test":
         if Path("results/bcb_5k_test_pairs.jsonl").exists():
-            return loader.load_jsonl(Path("results/bcb_5k_test_pairs.jsonl"), max_samples=max_samples)
+            return loader.load_jsonl(
+                Path("results/bcb_5k_test_pairs.jsonl"), max_samples=max_samples
+            )
         for target in [data_dir / "bcb_test.parquet", data_dir / "bcb_smoke.parquet"]:
             if target.exists():
                 return loader.load_parquet(target, max_samples=max_samples)
@@ -142,12 +168,18 @@ def load_pairs_data(cfg: dict[str, Any], split: str = "train", max_samples: int 
     # Fallback trực tiếp nạp từ Hugging Face
     logger.info("Chưa có file local, stream dữ liệu split '%s' từ Hugging Face...", split)
     hf_split = "validation" if split in ("val", "validation") else split
-    fallback_count = max_samples or (30000 if split == "train" else (3000 if split in ("val", "validation") else 5000))
-    raw_samples = loader.load_from_hf(split=hf_split, max_samples=fallback_count * 2, streaming=True)
+    fallback_count = max_samples or (
+        30000 if split == "train" else (3000 if split in ("val", "validation") else 5000)
+    )
+    raw_samples = loader.load_from_hf(
+        split=hf_split, max_samples=fallback_count * 2, streaming=True
+    )
     return loader.sample_subset(raw_samples, n_samples=fallback_count, balance=True)
 
 
-def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> dict[str, Any]:
+def compute_metrics(
+    y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5
+) -> dict[str, Any]:
     """Tính các chỉ số đánh giá phân loại nhị phân tại ngưỡng threshold."""
     y_pred = (y_prob >= threshold).astype(int)
     p = float(precision_score(y_true, y_pred, zero_division=0))
@@ -200,7 +232,30 @@ def get_collate_fn(
 ):
     """Tạo collate function tối ưu tương ứng theo từng mô hình."""
     if model_id in ("M1", "M2"):
-        max_len = int(cfg.get("tokenizer", {}).get("max_length", 512))
+        tok_cfg = cfg.get("tokenizer", {})
+        max_len = int(tok_cfg.get("max_length", 512))
+        dfg_cfg = tok_cfg.get("dfg", {})
+        if bool(dfg_cfg.get("enabled", False)):
+            max_vars = int(dfg_cfg.get("max_vars", 32))
+            return lambda b: collate_text_pairs_dfg(
+                b,
+                tokenizer,
+                max_length=max_len,
+                max_vars=max_vars,
+                device=device,
+            )
+        chunk_cfg = tok_cfg.get("chunking", {})
+        if bool(chunk_cfg.get("enabled", False)):
+            stride = int(chunk_cfg.get("stride", 384))
+            max_chunks = int(chunk_cfg.get("max_chunks", 8))
+            return lambda b: collate_text_pairs_chunked(
+                b,
+                tokenizer,
+                max_length=max_len,
+                stride=stride,
+                max_chunks=max_chunks,
+                device=device,
+            )
         return lambda b: collate_text_pairs(b, tokenizer, max_length=max_len, device=device)
 
     if model_id == "M3":
@@ -335,9 +390,21 @@ def train_model(
 
     # B5: focal loss (giảm áp lực easy negatives). B6: augmentation + SupCon.
     loss_cfg = tr_cfg.get("loss", {})
-    use_focal = str(loss_cfg.get("type", "bce")).lower() == "focal"
+    loss_type = str(loss_cfg.get("type", "bce")).lower()
+    use_focal = loss_type == "focal"
+    use_ohem = loss_type == "ohem"
     focal_gamma = float(loss_cfg.get("gamma", 2.0))
     focal_alpha = float(loss_cfg.get("alpha", 0.5))
+    ohem_keep_ratio = float(loss_cfg.get("keep_ratio", 0.3))
+    ohem_min_keep = int(loss_cfg.get("min_keep", 4))
+    ohem_pos_weight = float(loss_cfg.get("positives_weight", 1.0))
+    if use_ohem:
+        logger.info(
+            "OHEM (hard negative mining) bat dau: keep_ratio=%.2f, min_keep=%d, pos_weight=%.2f",
+            ohem_keep_ratio,
+            ohem_min_keep,
+            ohem_pos_weight,
+        )
 
     supcon_cfg = cfg.get("supcon", {})
     use_supcon = bool(supcon_cfg.get("enabled", False)) and model_id in ("M1", "M2")
@@ -348,13 +415,21 @@ def train_model(
     use_aug = bool(aug_cfg.get("enabled", False)) and model_id in ("M1", "M2")
     logger.info(
         "Loss config: focal=%s(gamma=%.2f, alpha=%.2f) | supcon=%s(w=%.3f, T=%.3f) | augmentation=%s",
-        use_focal, focal_gamma, focal_alpha, use_supcon, supcon_weight, supcon_temperature, use_aug,
+        use_focal,
+        focal_gamma,
+        focal_alpha,
+        use_supcon,
+        supcon_weight,
+        supcon_temperature,
+        use_aug,
     )
 
     logger.info("Đang nạp dữ liệu train & validation...")
     train_pairs = load_pairs_data(cfg, split="train", max_samples=limit_train)
     val_pairs = load_pairs_data(cfg, split="val", max_samples=limit_val)
-    logger.info("Dữ liệu nạp xong: %d train pairs, %d validation pairs", len(train_pairs), len(val_pairs))
+    logger.info(
+        "Dữ liệu nạp xong: %d train pairs, %d validation pairs", len(train_pairs), len(val_pairs)
+    )
 
     # Nạp cache AST hoặc CPG
     ast_store = None
@@ -375,25 +450,46 @@ def train_model(
             strip_comments_prob=float(aug_cfg.get("strip_comments_prob", 0.5)),
             seed=int(aug_cfg.get("seed", 42)),
         )
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, collate_fn=collate)
-    val_loader = DataLoader(BCBPairDataset(val_pairs), batch_size=batch_size, shuffle=False, collate_fn=collate)
+    train_loader = DataLoader(
+        train_dataset, batch_size=batch_size, shuffle=True, collate_fn=collate
+    )
+    val_loader = DataLoader(
+        BCBPairDataset(val_pairs), batch_size=batch_size, shuffle=False, collate_fn=collate
+    )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    
+
     # Cosine Annealing Learning Rate Scheduler: giảm dần từ lr -> eta_min theo từng epoch
     eta_min = float(tr_cfg.get("min_lr", 1e-6))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=eta_min)
-    logger.info("Khởi tạo CosineAnnealingLR (T_max=%d, lr=%.6f -> eta_min=%.6f)", epochs, lr, eta_min)
-    
+    logger.info(
+        "Khởi tạo CosineAnnealingLR (T_max=%d, lr=%.6f -> eta_min=%.6f)", epochs, lr, eta_min
+    )
+
     # Loss function với tùy chọn Label Smoothing (giảm sốc gradient)
     label_smoothing = float(tr_cfg.get("label_smoothing", 0.0))
     if label_smoothing > 0.0:
         logger.info("Kích hoạt Label Smoothing cho BCE: %.3f", label_smoothing)
     criterion = nn.BCEWithLogitsLoss()
 
-    def classification_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def classification_loss(
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        labels: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if use_focal:
             return focal_bce_with_logits(logits, targets, gamma=focal_gamma, alpha=focal_alpha)
+        if use_ohem:
+            if labels is None:
+                return criterion(logits, targets)
+            return ohem_bce_with_logits(
+                logits,
+                targets,
+                labels,
+                keep_ratio=ohem_keep_ratio,
+                min_keep=ohem_min_keep,
+                positives_weight=ohem_pos_weight,
+            )
         return criterion(logits, targets)
 
     # Kích hoạt FP16 Mixed Precision trên GPU (tăng tốc 5-8x trên Tensor Cores của Tesla T4)
@@ -434,19 +530,34 @@ def train_model(
         best_epoch = int(ckpt.get("best_epoch", -1))
         if (out_dir / "training_summary.json").exists():
             try:
-                old_summary = json.loads((out_dir / "training_summary.json").read_text(encoding="utf-8"))
+                old_summary = json.loads(
+                    (out_dir / "training_summary.json").read_text(encoding="utf-8")
+                )
                 history = old_summary.get("history", [])
             except Exception:
                 pass
-        logger.info("Tiếp tục huấn luyện từ epoch %d/%d (Best F1 trước đó: %.4f | Val Loss: %.4f)",
-                    start_epoch, epochs, best_f1, best_val_loss)
+        logger.info(
+            "Tiếp tục huấn luyện từ epoch %d/%d (Best F1 trước đó: %.4f | Val Loss: %.4f)",
+            start_epoch,
+            epochs,
+            best_f1,
+            best_val_loss,
+        )
 
-    logger.info("Cấu hình Early Stopping: enabled=%s, monitor=%s, mode=%s, min_delta=%.5f, patience=%d",
-                es_enabled, es_monitor, es_mode, es_min_delta, patience)
+    logger.info(
+        "Cấu hình Early Stopping: enabled=%s, monitor=%s, mode=%s, min_delta=%.5f, patience=%d",
+        es_enabled,
+        es_monitor,
+        es_mode,
+        es_min_delta,
+        patience,
+    )
     logger.info("Bắt đầu huấn luyện từ epoch %d đến %d...", start_epoch, epochs)
     for epoch in range(start_epoch, epochs + 1):
         if (time.perf_counter() - t_start) > time_budget_s:
-            logger.warning("Đã chạm giới hạn thời gian (time budget %ds). Dừng train an toàn.", time_budget_s)
+            logger.warning(
+                "Đã chạm giới hạn thời gian (time budget %ds). Dừng train an toàn.", time_budget_s
+            )
             break
 
         model.train()
@@ -464,7 +575,7 @@ def train_model(
                         if label_smoothing > 0.0
                         else labels
                     )
-                    cls_loss = classification_loss(logits, targets)
+                    cls_loss = classification_loss(logits, targets, labels)
                     s_loss = supcon_loss(ha, hb, labels, temperature=supcon_temperature)
                     loss = (cls_loss + supcon_weight * s_loss) / grad_accum
                 else:
@@ -474,7 +585,7 @@ def train_model(
                         if label_smoothing > 0.0
                         else labels
                     )
-                    loss = classification_loss(logits, targets) / grad_accum
+                    loss = classification_loss(logits, targets, labels) / grad_accum
 
             if use_amp:
                 scaler.scale(loss).backward()
@@ -556,7 +667,9 @@ def train_model(
         current_lr = optimizer.param_groups[0]["lr"]
         scheduler.step()
         next_lr = optimizer.param_groups[0]["lr"]
-        logger.info("Learning Rate Epoch %d: %.6f -> Next Epoch LR: %.6f", epoch, current_lr, next_lr)
+        logger.info(
+            "Learning Rate Epoch %d: %.6f -> Next Epoch LR: %.6f", epoch, current_lr, next_lr
+        )
 
         ep_record = {
             "epoch": epoch,
@@ -625,16 +738,28 @@ def train_model(
                 },
                 out_dir / "best_checkpoint.pt",
             )
-            logger.info(">>> Đã lưu BEST CHECKPOINT tại epoch %d (Val F1: %.4f | Val Loss: %.4f)", epoch, best_f1, val_loss)
+            logger.info(
+                ">>> Đã lưu BEST CHECKPOINT tại epoch %d (Val F1: %.4f | Val Loss: %.4f)",
+                epoch,
+                best_f1,
+                val_loss,
+            )
 
         if improved:
             patience_counter = 0
             logger.info("Tiêu chí %s cải thiện (patience reset về 0).", es_monitor)
         else:
             patience_counter += 1
-            logger.info("Tiêu chí %s không cải thiện rõ rệt (%d/%d epochs).", es_monitor, patience_counter, patience)
+            logger.info(
+                "Tiêu chí %s không cải thiện rõ rệt (%d/%d epochs).",
+                es_monitor,
+                patience_counter,
+                patience,
+            )
             if es_enabled and patience_counter >= patience:
-                logger.info("Early stopping kích hoạt sau %d epoch liên tiếp không cải thiện.", patience)
+                logger.info(
+                    "Early stopping kích hoạt sau %d epoch liên tiếp không cải thiện.", patience
+                )
                 break
 
     # Lưu training summary
@@ -650,7 +775,9 @@ def train_model(
     (out_dir / "training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("\n" + "=" * 50)
     print("TRAINING HOÀN TẤT!")
-    print(f"Best Epoch: {best_epoch} | Best Val F1: {best_f1:.4f} (Threshold: {best_threshold:.4f})")
+    print(
+        f"Best Epoch: {best_epoch} | Best Val F1: {best_f1:.4f} (Threshold: {best_threshold:.4f})"
+    )
     print(f"Checkpoint lưu tại: {out_dir / 'best_checkpoint.pt'}")
     print("=" * 50)
     return summary
@@ -691,7 +818,15 @@ def evaluate_model(
     cpg_dir = setup_cpg_export_dir() if model_id == "M4" else None
 
     collate = get_collate_fn(cfg, model_id, tokenizer, device, ast_store=ast_store, cpg_dir=cpg_dir)
-    test_loader = DataLoader(BCBPairDataset(test_pairs), batch_size=32, shuffle=False, collate_fn=collate)
+    eval_batch = 32
+    if model_id in ("M1", "M2") and bool(
+        cfg.get("tokenizer", {}).get("chunking", {}).get("enabled", False)
+    ):
+        eval_batch = int(cfg["tokenizer"]["chunking"].get("eval_batch_size", 8))
+        logger.info("Chunking bat: giam eval batch size xuong %d de tranh OOM VRAM", eval_batch)
+    test_loader = DataLoader(
+        BCBPairDataset(test_pairs), batch_size=eval_batch, shuffle=False, collate_fn=collate
+    )
 
     tr_cfg = cfg.get("training", {})
     use_amp = bool(tr_cfg.get("mixed_precision", False)) and (device.type == "cuda")
@@ -724,8 +859,12 @@ def main() -> None:
         default="preflight",
         help="Chế độ thực thi",
     )
-    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--time-budget-s", type=int, default=10 * 3600, help="Giới hạn thời gian chạy (giây)")
+    parser.add_argument(
+        "--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu"
+    )
+    parser.add_argument(
+        "--time-budget-s", type=int, default=10 * 3600, help="Giới hạn thời gian chạy (giây)"
+    )
     parser.add_argument("--limit-train", type=int, default=None, help="Giới hạn số mẫu train")
     parser.add_argument("--limit-val", type=int, default=None, help="Giới hạn số mẫu validation")
     parser.add_argument("--limit-test", type=int, default=None, help="Giới hạn số mẫu test")
